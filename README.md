@@ -1,4 +1,4 @@
-# BusWatch Campus 🚌
+# BusWatch Campus 
 
 **Application mobile de suivi des bus universitaires – EST Nador**
 
