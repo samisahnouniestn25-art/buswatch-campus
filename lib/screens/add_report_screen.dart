@@ -26,12 +26,57 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
   int crowdLevel = 1;
   bool isSaving = false;
 
+  // Message affiche au centre de l'ecran.
+  Future<void> showCenterMessage({
+    required String message,
+    required Color color,
+    required IconData icon,
+  }) async {
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) {
+        return AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: color, size: 48),
+              const SizedBox(height: 16),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: navy,
+                ),
+              ),
+            ],
+          ),
+          actionsAlignment: MainAxisAlignment.center,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('OK'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  // Enregistrement du signalement.
   Future<void> submitReport() async {
     if (selectedStopId == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Veuillez sélectionner un arrêt.'),
-        ),
+      await showCenterMessage(
+        message: 'Veuillez sélectionner un arrêt.',
+        color: Colors.orange,
+        icon: Icons.warning_amber_rounded,
       );
       return;
     }
@@ -64,18 +109,17 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
 
           if (!mounted) return;
 
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Veuillez attendre encore $remaining secondes.',
-              ),
-              backgroundColor: Colors.orange.shade800,
-            ),
+          await showCenterMessage(
+            message: 'Veuillez attendre encore $remaining secondes.',
+            color: Colors.orange.shade800,
+            icon: Icons.timer_rounded,
           );
+
           return;
         }
       }
 
+      // Insertion dans SQLite.
       await db.insert('reports', {
         'line_id': lineId,
         'stop_id': selectedStopId,
@@ -86,22 +130,24 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
 
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Signalement ajouté avec succès !'),
-          backgroundColor: Colors.green,
-        ),
+      // Message de confirmation au centre.
+      await showCenterMessage(
+        message: 'Signalement ajouté avec succès !',
+        color: Colors.green,
+        icon: Icons.check_circle_rounded,
       );
 
+      if (!mounted) return;
+
+      // Retour a la page precedente apres confirmation.
       Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Erreur : $e'),
-          backgroundColor: Colors.red,
-        ),
+      await showCenterMessage(
+        message: 'Erreur : $e',
+        color: Colors.red,
+        icon: Icons.error_outline_rounded,
       );
     } finally {
       if (mounted) {
@@ -110,6 +156,7 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
     }
   }
 
+  // Titre des sections.
   Widget sectionTitle(String title, String subtitle, IconData icon) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -151,6 +198,7 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
     );
   }
 
+  // Option de l'etat du bus.
   Widget buildStatusOption({
     required String value,
     required String label,
@@ -188,8 +236,9 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 12,
-                  fontWeight:
-                  isSelected ? FontWeight.bold : FontWeight.w500,
+                  fontWeight: isSelected
+                      ? FontWeight.bold
+                      : FontWeight.w500,
                   color: isSelected ? color : navy,
                 ),
               ),
@@ -208,6 +257,7 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
     );
   }
 
+  // Option du niveau d'affluence.
   Widget buildCrowdOption({
     required int value,
     required String label,
@@ -281,6 +331,8 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
       ),
     );
   }
+
+  // Selection de l'arret.
   Widget buildStopSelector() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -336,7 +388,9 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
                       isSelected
                           ? Icons.check_circle_rounded
                           : Icons.circle_outlined,
-                      color: isSelected ? primaryBlue : Colors.grey.shade400,
+                      color: isSelected
+                          ? primaryBlue
+                          : Colors.grey.shade400,
                     ),
                   ],
                 ),
@@ -377,7 +431,7 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // En-tête de la ligne.
+                    // En-tete de la ligne.
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.all(20),
@@ -441,7 +495,7 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
 
                     const SizedBox(height: 32),
 
-                    // Arrêt actuel.
+                    // Arret actuel.
                     sectionTitle(
                       'Arrêt actuel',
                       'Où se trouve actuellement le bus ?',
@@ -452,7 +506,7 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
 
                     const SizedBox(height: 32),
 
-                    // État du bus.
+                    // Etat du bus.
                     sectionTitle(
                       'État du bus',
                       'Sélectionnez la situation observée.',
