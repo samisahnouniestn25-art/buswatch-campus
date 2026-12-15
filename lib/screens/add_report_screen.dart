@@ -1,79 +1,149 @@
+import 'package:material_ui/material_ui.dart';
 
-import 'package:flutter/material.dart';
-import '../data/db_helper.dart';
+import '../data/bus_repository.dart';
+import '../models/bus_line.dart';
+import '../models/bus_stop.dart';
+import '../models/report.dart';
+import '../services/eta_calculator.dart';
+import '../theme/app_colors.dart';
+import '../widgets/center_message.dart';
+import '../widgets/report_choice_fields.dart';
+import '../widgets/report_form_fields.dart';
+import '../widgets/report_form_parts.dart';
 
-const Color navy = Color(0xFF17365D);
-const Color primaryBlue = Color(0xFF2878C7);
-const Color pageBackground = Color(0xFFF4F7FC);
-
+/// Add-report form: line, stop, status and crowd level.
+///
+/// [line] is optional: when the form is opened from a line's detail screen the
+/// line is fixed, otherwise the student picks one from the full list.
 class ReportFormScreen extends StatefulWidget {
-  final Map<String, dynamic> line;
-  final List<Map<String, dynamic>> stops;
-
   const ReportFormScreen({
     super.key,
-    required this.line,
-    required this.stops,
+    required this.repository,
+    this.line,
+    this.stops = const [],
   });
+
+  final BusRepository repository;
+  final BusLine? line;
+  final List<BusStop> stops;
 
   @override
   State<ReportFormScreen> createState() => _ReportFormScreenState();
 }
 
 class _ReportFormScreenState extends State<ReportFormScreen> {
+  BusLine? selectedLine;
+  List<BusLine> lines = [];
+  List<BusStop> stops = [];
+
   int? selectedStopId;
   String selectedStatus = 'PASSAGE';
   int crowdLevel = 1;
+
+  bool isLoadingLines = false;
+  bool isLoadingStops = false;
+  bool linesFailed = false;
+  bool stopsFailed = false;
   bool isSaving = false;
 
-  // Message affiche au centre de l'ecran.
-  Future<void> showCenterMessage({
-    required String message,
-    required Color color,
-    required IconData icon,
-  }) async {
-    if (!mounted) return;
+  @override
+  void initState() {
+    super.initState();
 
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      builder: (dialogContext) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, color: color, size: 48),
-              const SizedBox(height: 16),
-              Text(
-                message,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: navy,
-                ),
-              ),
-            ],
-          ),
-          actionsAlignment: MainAxisAlignment.center,
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('OK'),
-            ),
-          ],
-        );
-      },
-    );
+    selectedLine = widget.line;
+    stops = widget.stops;
+
+    if (selectedLine == null) {
+      loadLines();
+    } else if (stops.isEmpty) {
+      loadStops();
+    }
   }
 
-  // Enregistrement du signalement.
+  Future<void> loadLines() async {
+    setState(() {
+      isLoadingLines = true;
+      linesFailed = false;
+    });
+
+    try {
+      final List<BusLine> loaded = await widget.repository.getLines();
+
+      if (!mounted) return;
+
+      setState(() {
+        lines = loaded;
+        isLoadingLines = false;
+      });
+    } catch (error) {
+      debugPrint('ReportFormScreen loadLines failed: $error');
+
+      if (!mounted) return;
+
+      setState(() {
+        isLoadingLines = false;
+        linesFailed = true;
+      });
+    }
+  }
+
+  Future<void> loadStops() async {
+    final int? lineId = selectedLine?.id;
+
+    if (lineId == null) return;
+
+    setState(() {
+      isLoadingStops = true;
+      stopsFailed = false;
+    });
+
+    try {
+      final List<BusStop> loaded = await widget.repository.getStops(lineId);
+
+      if (!mounted) return;
+
+      setState(() {
+        stops = loaded;
+        isLoadingStops = false;
+      });
+    } catch (error) {
+      debugPrint('ReportFormScreen loadStops failed: $error');
+
+      if (!mounted) return;
+
+      setState(() {
+        isLoadingStops = false;
+        stopsFailed = true;
+      });
+    }
+  }
+
+  void selectLine(BusLine line) {
+    setState(() {
+      selectedLine = line;
+      selectedStopId = null;
+      stops = [];
+    });
+
+    loadStops();
+  }
+
   Future<void> submitReport() async {
+    final BusLine? line = selectedLine;
+
+    if (line == null) {
+      await showCenterMessage(
+        context: context,
+        message: 'Veuillez sélectionner une ligne.',
+        color: Colors.orange,
+        icon: Icons.warning_amber_rounded,
+      );
+      return;
+    }
+
     if (selectedStopId == null) {
       await showCenterMessage(
+        context: context,
         message: 'Veuillez sélectionner un arrêt.',
         color: Colors.orange,
         icon: Icons.warning_amber_rounded,
@@ -84,54 +154,41 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
     setState(() => isSaving = true);
 
     try {
-      final db = await DBHelper.instance.database;
-      final lineId = widget.line['id'] as int;
-
-      // Anti-spam : un signalement toutes les 2 minutes par ligne.
-      final latestReports = await db.query(
-        'reports',
-        where: 'line_id = ?',
-        whereArgs: [lineId],
-        orderBy: 'reported_at DESC',
-        limit: 1,
+      // Anti-spam: one report every 2 minutes, per line.
+      final Report? lastReport = await widget.repository.getLatestReport(
+        line.id!,
+      );
+      final Duration remaining = EtaCalculator.canReport(
+        lastReportTime: lastReport?.reportedAt,
       );
 
-      if (latestReports.isNotEmpty) {
-        final lastReport = DateTime.parse(
-          latestReports.first['reported_at'] as String,
+      if (remaining > Duration.zero) {
+        if (!mounted) return;
+
+        await showCenterMessage(
+          context: context,
+          message: 'Veuillez attendre encore ${remaining.inSeconds} secondes.',
+          color: Colors.orange.shade800,
+          icon: Icons.timer_rounded,
         );
 
-        final elapsed = DateTime.now().difference(lastReport);
-        const cooldown = Duration(minutes: 2);
-
-        if (elapsed < cooldown) {
-          final remaining = cooldown.inSeconds - elapsed.inSeconds;
-
-          if (!mounted) return;
-
-          await showCenterMessage(
-            message: 'Veuillez attendre encore $remaining secondes.',
-            color: Colors.orange.shade800,
-            icon: Icons.timer_rounded,
-          );
-
-          return;
-        }
+        return;
       }
 
-      // Insertion dans SQLite.
-      await db.insert('reports', {
-        'line_id': lineId,
-        'stop_id': selectedStopId,
-        'status': selectedStatus,
-        'crowd_level': crowdLevel,
-        'reported_at': DateTime.now().toIso8601String(),
-      });
+      await widget.repository.addReport(
+        Report(
+          lineId: line.id!,
+          stopId: selectedStopId!,
+          status: selectedStatus,
+          crowdLevel: crowdLevel,
+          reportedAt: DateTime.now(),
+        ),
+      );
 
       if (!mounted) return;
 
-      // Message de confirmation au centre.
       await showCenterMessage(
+        context: context,
         message: 'Signalement ajouté avec succès !',
         color: Colors.green,
         icon: Icons.check_circle_rounded,
@@ -139,13 +196,15 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
 
       if (!mounted) return;
 
-      // Retour a la page precedente apres confirmation.
       Navigator.pop(context, true);
-    } catch (e) {
+    } catch (error) {
+      debugPrint('ReportFormScreen submitReport failed: $error');
+
       if (!mounted) return;
 
       await showCenterMessage(
-        message: 'Erreur : $e',
+        context: context,
+        message: 'Impossible d’enregistrer le signalement. Réessayez.',
         color: Colors.red,
         icon: Icons.error_outline_rounded,
       );
@@ -156,270 +215,87 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
     }
   }
 
-  // Titre des sections.
-  Widget sectionTitle(String title, String subtitle, IconData icon) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Container(
-          width: 44,
-          height: 44,
-          decoration: BoxDecoration(
-            color: primaryBlue.withValues(alpha: 0.10),
-            borderRadius: BorderRadius.circular(13),
-          ),
-          child: Icon(icon, color: primaryBlue, size: 23),
+  Widget buildLineSection() {
+    if (isLoadingLines) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(12),
+          child: CircularProgressIndicator(color: AppColors.primaryBlue),
         ),
-        const SizedBox(width: 13),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
-                  color: navy,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                subtitle,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Colors.grey.shade600,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
+      );
+    }
+
+    if (linesFailed) {
+      return ReportFormLoadError(
+        message: 'Impossible de charger les lignes.',
+        onRetry: loadLines,
+      );
+    }
+
+    return LineSelector(
+      lines: lines,
+      selectedId: selectedLine?.id,
+      onSelected: selectLine,
     );
   }
 
-  // Option de l'etat du bus.
-  Widget buildStatusOption({
-    required String value,
-    required String label,
-    required IconData icon,
-    required Color color,
-  }) {
-    final isSelected = selectedStatus == value;
-
-    return Expanded(
-      child: InkWell(
-        onTap: () => setState(() => selectedStatus = value),
-        borderRadius: BorderRadius.circular(15),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(
-            vertical: 15,
-            horizontal: 8,
-          ),
-          decoration: BoxDecoration(
-            color: isSelected
-                ? color.withValues(alpha: 0.09)
-                : Colors.white,
-            borderRadius: BorderRadius.circular(15),
-            border: Border.all(
-              color: isSelected ? color : Colors.grey.shade200,
-              width: isSelected ? 1.6 : 1,
-            ),
-          ),
-          child: Column(
-            children: [
-              Icon(icon, color: color, size: 25),
-              const SizedBox(height: 9),
-              Text(
-                label,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: isSelected
-                      ? FontWeight.bold
-                      : FontWeight.w500,
-                  color: isSelected ? color : navy,
-                ),
-              ),
-              const SizedBox(height: 7),
-              Icon(
-                isSelected
-                    ? Icons.check_circle
-                    : Icons.circle_outlined,
-                size: 16,
-                color: isSelected ? color : Colors.grey.shade300,
-              ),
-            ],
-          ),
+  Widget buildStopSection() {
+    if (selectedLine == null) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(15),
+          border: Border.all(color: AppColors.cardBorder),
         ),
-      ),
-    );
-  }
-
-  // Option du niveau d'affluence.
-  Widget buildCrowdOption({
-    required int value,
-    required String label,
-    required String description,
-    required IconData icon,
-  }) {
-    final isSelected = crowdLevel == value;
-
-    return Expanded(
-      child: InkWell(
-        onTap: () => setState(() => crowdLevel = value),
-        borderRadius: BorderRadius.circular(15),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(
-            vertical: 16,
-            horizontal: 4,
-          ),
-          decoration: BoxDecoration(
-            color: isSelected
-                ? primaryBlue.withValues(alpha: 0.09)
-                : Colors.white,
-            borderRadius: BorderRadius.circular(15),
-            border: Border.all(
-              color: isSelected
-                  ? primaryBlue
-                  : Colors.grey.shade200,
-              width: isSelected ? 1.6 : 1,
-            ),
-          ),
-          child: Column(
-            children: [
-              Icon(
-                icon,
-                color: isSelected
-                    ? primaryBlue
-                    : Colors.grey.shade500,
-                size: 26,
-              ),
-              const SizedBox(height: 9),
-              Text(
-                label,
-                style: const TextStyle(
-                  color: navy,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 5),
-              Text(
-                description,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Colors.grey.shade600,
-                  fontSize: 10,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Icon(
-                isSelected
-                    ? Icons.check_circle
-                    : Icons.circle_outlined,
-                size: 16,
-                color: isSelected
-                    ? primaryBlue
-                    : Colors.grey.shade300,
-              ),
-            ],
-          ),
+        child: Text(
+          'Choisissez d’abord une ligne pour voir ses arrêts.',
+          style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
         ),
-      ),
-    );
-  }
+      );
+    }
 
-  // Selection de l'arret.
-  Widget buildStopSelector() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        ...widget.stops.map((stop) {
-          final int stopId = stop['id'] as int;
-          final bool isSelected = selectedStopId == stopId;
+    if (isLoadingStops) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(12),
+          child: CircularProgressIndicator(color: AppColors.primaryBlue),
+        ),
+      );
+    }
 
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(16),
-              onTap: () {
-                setState(() {
-                  selectedStopId = stopId;
-                });
-              },
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 200),
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: isSelected
-                      ? primaryBlue.withValues(alpha: 0.08)
-                      : Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: isSelected
-                        ? primaryBlue
-                        : Colors.grey.shade200,
-                    width: isSelected ? 1.5 : 1,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.location_on_rounded,
-                      color: isSelected ? primaryBlue : Colors.grey,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        stop['name'].toString(),
-                        style: TextStyle(
-                          color: navy,
-                          fontSize: 14,
-                          fontWeight: isSelected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                        ),
-                      ),
-                    ),
-                    Icon(
-                      isSelected
-                          ? Icons.check_circle_rounded
-                          : Icons.circle_outlined,
-                      color: isSelected
-                          ? primaryBlue
-                          : Colors.grey.shade400,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }),
-      ],
+    if (stopsFailed) {
+      return ReportFormLoadError(
+        message: 'Impossible de charger les arrêts de cette ligne.',
+        onRetry: loadStops,
+      );
+    }
+
+    return StopSelector(
+      stops: stops,
+      selectedId: selectedStopId,
+      onSelected: (stop) => setState(() => selectedStopId = stop.id),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final lineName =
-        widget.line['name']?.toString() ?? 'Ligne de bus';
+    final String headerTitle = selectedLine == null
+        ? 'Choisissez une ligne'
+        : selectedLine!.name;
 
     return Scaffold(
-      backgroundColor: pageBackground,
+      backgroundColor: AppColors.pageBackground,
       appBar: AppBar(
         backgroundColor: Colors.white,
-        foregroundColor: navy,
+        foregroundColor: AppColors.navy,
+        surfaceTintColor: Colors.transparent,
         elevation: 0,
         centerTitle: true,
         title: const Text(
           'Nouveau signalement',
-          style: TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-          ),
+          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
         ),
       ),
       body: SafeArea(
@@ -431,249 +307,55 @@ class _ReportFormScreenState extends State<ReportFormScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // En-tete de la ligne.
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(20),
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [navy, primaryBlue],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                        ),
-                        borderRadius: BorderRadius.circular(20),
+                    ReportFormHeader(title: headerTitle),
+                    if (widget.line == null) ...[
+                      const SizedBox(height: 28),
+                      const FormSectionTitle(
+                        title: 'Ligne',
+                        subtitle: 'Quelle ligne souhaitez-vous signaler ?',
+                        icon: Icons.route_rounded,
                       ),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 54,
-                            height: 54,
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(15),
-                            ),
-                            child: const Icon(
-                              Icons.directions_bus_rounded,
-                              color: Colors.white,
-                              size: 29,
-                            ),
-                          ),
-                          const SizedBox(width: 15),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'SIGNALER UN BUS',
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 1,
-                                  ),
-                                ),
-                                const SizedBox(height: 7),
-                                Text(
-                                  lineName,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Icon(
-                            Icons.edit_location_alt_rounded,
-                            color: Colors.white,
-                            size: 27,
-                          ),
-                        ],
-                      ),
+                      const SizedBox(height: 14),
+                      buildLineSection(),
+                    ],
+                    const SizedBox(height: 28),
+                    const FormSectionTitle(
+                      title: 'Arrêt actuel',
+                      subtitle: 'Où se trouve actuellement le bus ?',
+                      icon: Icons.location_on_rounded,
                     ),
-
-                    const SizedBox(height: 32),
-
-                    // Arret actuel.
-                    sectionTitle(
-                      'Arrêt actuel',
-                      'Où se trouve actuellement le bus ?',
-                      Icons.location_on_rounded,
+                    const SizedBox(height: 14),
+                    buildStopSection(),
+                    const SizedBox(height: 28),
+                    const FormSectionTitle(
+                      title: 'État du bus',
+                      subtitle: 'Sélectionnez la situation observée.',
+                      icon: Icons.directions_bus_rounded,
                     ),
-                    const SizedBox(height: 16),
-                    buildStopSelector(),
-
-                    const SizedBox(height: 32),
-
-                    // Etat du bus.
-                    sectionTitle(
-                      'État du bus',
-                      'Sélectionnez la situation observée.',
-                      Icons.directions_bus_rounded,
+                    const SizedBox(height: 14),
+                    StatusSelector(
+                      selected: selectedStatus,
+                      onSelected: (value) =>
+                          setState(() => selectedStatus = value),
                     ),
-                    const SizedBox(height: 16),
-
-                    Row(
-                      children: [
-                        buildStatusOption(
-                          value: 'PASSAGE',
-                          label: 'En passage',
-                          icon: Icons.check_circle_outline,
-                          color: Colors.green,
-                        ),
-                        const SizedBox(width: 12),
-                        buildStatusOption(
-                          value: 'COMPLET',
-                          label: 'Complet',
-                          icon: Icons.people_alt_rounded,
-                          color: Colors.orange,
-                        ),
-                      ],
+                    const SizedBox(height: 28),
+                    const FormSectionTitle(
+                      title: 'Niveau d’affluence',
+                      subtitle: 'Combien de personnes sont dans le bus ?',
+                      icon: Icons.groups_rounded,
                     ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        buildStatusOption(
-                          value: 'RETARD',
-                          label: 'En retard',
-                          icon: Icons.access_time_rounded,
-                          color: Colors.deepOrange,
-                        ),
-                        const SizedBox(width: 12),
-                        buildStatusOption(
-                          value: 'PANNE',
-                          label: 'En panne',
-                          icon: Icons.warning_amber_rounded,
-                          color: Colors.red,
-                        ),
-                      ],
+                    const SizedBox(height: 14),
+                    CrowdSelector(
+                      selected: crowdLevel,
+                      onSelected: (value) => setState(() => crowdLevel = value),
                     ),
-
-                    const SizedBox(height: 32),
-
-                    // Niveau d'affluence.
-                    sectionTitle(
-                      'Niveau d’affluence',
-                      'Combien de personnes sont dans le bus ?',
-                      Icons.groups_rounded,
-                    ),
-                    const SizedBox(height: 16),
-
-                    Row(
-                      children: [
-                        buildCrowdOption(
-                          value: 1,
-                          label: 'Faible',
-                          description: 'Peu de monde',
-                          icon: Icons.person_outline,
-                        ),
-                        const SizedBox(width: 10),
-                        buildCrowdOption(
-                          value: 2,
-                          label: 'Moyenne',
-                          description: 'Modéré',
-                          icon: Icons.people_outline,
-                        ),
-                        const SizedBox(width: 10),
-                        buildCrowdOption(
-                          value: 3,
-                          label: 'Forte',
-                          description: 'Très rempli',
-                          icon: Icons.groups_rounded,
-                        ),
-                      ],
-                    ),
-
-                    const SizedBox(height: 25),
-
-                    // Rappel anti-spam.
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(15),
-                      decoration: BoxDecoration(
-                        color: Colors.blue.shade50,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: Colors.blue.shade100,
-                        ),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(
-                            Icons.info_outline,
-                            color: Colors.blue.shade700,
-                          ),
-                          const SizedBox(width: 11),
-                          Expanded(
-                            child: Text(
-                              'Un nouveau signalement sur cette ligne '
-                                  'est possible toutes les 2 minutes.',
-                              style: TextStyle(
-                                color: Colors.blue.shade900,
-                                fontSize: 12,
-                                height: 1.5,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    const SizedBox(height: 24),
+                    const AntiSpamNote(),
                   ],
                 ),
               ),
             ),
-
-            // Bouton d'envoi fixe.
-            Container(
-              padding: const EdgeInsets.fromLTRB(18, 13, 18, 16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.05),
-                    blurRadius: 12,
-                    offset: const Offset(0, -3),
-                  ),
-                ],
-              ),
-              child: SizedBox(
-                width: double.infinity,
-                height: 54,
-                child: ElevatedButton.icon(
-                  onPressed: isSaving ? null : submitReport,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: primaryBlue,
-                    foregroundColor: Colors.white,
-                    disabledBackgroundColor: Colors.blueGrey,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(15),
-                    ),
-                    elevation: 0,
-                  ),
-                  icon: isSaving
-                      ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                      : const Icon(Icons.send_rounded),
-                  label: Text(
-                    isSaving
-                        ? 'Enregistrement...'
-                        : 'Envoyer le signalement',
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            SubmitReportButton(isSaving: isSaving, onPressed: submitReport),
           ],
         ),
       ),
